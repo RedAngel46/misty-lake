@@ -1,7 +1,7 @@
 import * as THREE from "three"
-import { createGame, followCamera, math } from "./engine/index.js"
+import { createGame, followCamera, createPhysics, createParticles, createAmbience as createWeather } from "./engine/index.js"
 import { buildWorld, heightAt, roadInfo, startPose, PALETTE } from "./world.js"
-import { createCar, driveCar, createCarView, syncCarView } from "./car.js"
+import { createCar, driveCar, settleCar, createCarView, syncCarView } from "./car.js"
 import { createAmbience } from "./ambience.js"
 
 const game = createGame({
@@ -12,8 +12,10 @@ const game = createGame({
   actions: { mute: ["KeyM"] },
 })
 
-const world = buildWorld(game.scene, game.renderer)
-const ambience = createAmbience()
+// Gravity is off: the terrain sets each car's height, the physics only keeps cars out of trees and rocks.
+const physics = createPhysics({ gravity: 0 })
+const world = buildWorld(game.scene, game.renderer, physics)
+const ambience = createAmbience(game.audio)
 
 // Every car in the valley by id. Only "me" is driven here; other players' cars
 // would be added to this map with their state coming from the network.
@@ -21,6 +23,7 @@ const cars = new Map()
 const views = new Map()
 const me = createCar({ id: "me", ...startPose(), color: "#3f5b4a" })
 cars.set(me.id, me)
+const myBody = physics.addBody({ radius: 1.1, height: 1.4, gravityScale: 0 })
 
 function viewFor(car) {
   if (!views.has(car.id)) views.set(car.id, game.add(createCarView(car.color)))
@@ -33,18 +36,10 @@ const rig = followCamera(game.engine, chase, { distance: 8.5, height: 3.1, stiff
 const startHeading = me.heading
 game.camera.position.set(me.x + Math.sin(startHeading) * 12, me.y + 5, me.z + Math.cos(startHeading) * 12)
 
-// Light rain, in a box that travels with the camera.
-const DROPS = 1800
-const RAIN = { w: 70, h: 34 }
-const rainPos = new Float32Array(DROPS * 6)
-const drops = []
-for (let i = 0; i < DROPS; i++) drops.push({ x: math.randRange(-RAIN.w / 2, RAIN.w / 2), y: math.randRange(0, RAIN.h), z: math.randRange(-RAIN.w / 2, RAIN.w / 2), v: math.randRange(14, 19) })
-const rainGeo = new THREE.BufferGeometry()
-rainGeo.setAttribute("position", new THREE.BufferAttribute(rainPos, 3))
-const rain = new THREE.LineSegments(rainGeo, new THREE.LineBasicMaterial({ color: "#d9d6cc", transparent: true, opacity: 0.28, depthWrite: false }))
-rain.frustumCulled = false
-game.add(rain)
-const wind = new THREE.Vector2(1.4, 0.6)
+// Light rain from the engine's drifting field, riding along with the car.
+createWeather(game.engine, { count: 2200, radius: 40, color: "#e6e1d4", size: 0.15, drift: 15, follow: chase })
+// Dust kicked up by the tyres off the asphalt.
+const dust = createParticles(game.engine, { max: 400, size: 0.9, color: "#b9a88a", gravity: 0, blending: THREE.NormalBlending })
 
 game.hud.keys({ "WASD / arrows": "drive", Space: "brake", R: "back to road", M: "sound" })
 game.hud.toast("Misty Lake — no clock, no score. Just drive.", { at: "top-center", duration: 6000 })
@@ -53,7 +48,9 @@ setTimeout(() => game.hud.root?.querySelector?.(".hud-keys")?.animate([{ opacity
 game.onUpdate((dt, elapsed) => {
   const throttle = -game.input.move.y
   const controls = { throttle, steer: game.input.move.x, brake: game.input.down("jump") }
-  driveCar(me, controls, dt, world.colliders)
+  driveCar(me, controls, dt, myBody)
+  physics.step(dt)
+  settleCar(me, myBody, dt)
 
   if (game.input.pressed("restart")) {
     // Back onto the centreline, facing along the road the way the car was pointing.
@@ -61,7 +58,7 @@ game.onUpdate((dt, elapsed) => {
     const dir = Math.sign(-Math.sin(me.heading) * info.dx - Math.cos(me.heading) * info.dz) || 1
     Object.assign(me, createCar({ id: me.id, x: info.px, z: info.pz, heading: Math.atan2(-info.dx * dir, -info.dz * dir), color: me.color }))
   }
-  if (game.input.pressed("mute")) game.hud.toast(ambience.toggleMute() ? "Sound off" : "Sound on", { duration: 1200 })
+  if (game.input.pressed("mute")) game.hud.toast(game.audio.toggleMute().muted ? "Sound off" : "Sound on", { duration: 1200 })
 
   for (const car of cars.values()) syncCarView(viewFor(car), car, dt)
   ambience.update(dt, me, throttle)
@@ -71,24 +68,9 @@ game.onUpdate((dt, elapsed) => {
   chase.rotation.set(0, me.heading, 0)
   rig.distance = 8.5 + Math.abs(me.speed) * 0.06
 
-  // Rain falls, slanted by the wind, and wraps around the camera.
-  const cam = game.camera.position
-  for (let i = 0; i < DROPS; i++) {
-    const d = drops[i]
-    d.y -= d.v * dt
-    if (d.y < 0) d.y += RAIN.h
-    const x = cam.x + math.wrap(d.x + wind.x * elapsed - cam.x, -RAIN.w / 2, RAIN.w / 2)
-    const z = cam.z + math.wrap(d.z + wind.y * elapsed - cam.z, -RAIN.w / 2, RAIN.w / 2)
-    const y = cam.y - RAIN.h / 2 + d.y
-    const k = i * 6
-    rainPos[k] = x
-    rainPos[k + 1] = y
-    rainPos[k + 2] = z
-    rainPos[k + 3] = x - wind.x * 0.05
-    rainPos[k + 4] = y + 0.55
-    rainPos[k + 5] = z - wind.y * 0.05
+  if (me.offRoad > 0.5 && Math.abs(me.speed) > 3) {
+    dust.stream([me.x + Math.sin(me.heading) * 2, me.y + 0.3, me.z + Math.cos(me.heading) * 2], dt, { rate: Math.abs(me.speed) * 1.5, speed: 1, lifetime: 1.4, gravityScale: -0.1, drag: 2 })
   }
-  rainGeo.attributes.position.needsUpdate = true
 
   world.follow(chase.position, game.camera, elapsed)
 })

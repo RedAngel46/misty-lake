@@ -1,6 +1,6 @@
 import * as THREE from "three"
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js"
-import { models, materials, math } from "./engine/index.js"
+import { models, materials, math, lights } from "./engine/index.js"
 
 // The whole valley is a pure function of position, so any player's game builds the same world.
 const rand = math.createRandom(1971).next
@@ -181,7 +181,7 @@ export const PALETTE = {
   sun: "#ffc27a",
 }
 
-export function buildWorld(scene, renderer) {
+export function buildWorld(scene, renderer, physics) {
   scene.background = materials.gradientTexture([[0, PALETTE.skyTop], [0.55, "#dcc8a4"], [1, PALETTE.skyLow]])
   scene.fog = new THREE.FogExp2(PALETTE.fog, 0.0105)
 
@@ -195,16 +195,13 @@ export function buildWorld(scene, renderer) {
   scene.environment = pmrem.fromScene(envScene, 0.02).texture
   scene.environmentIntensity = 0.55
 
-  // Golden-hour light: a low warm sun and a cool sky fill.
-  const sun = new THREE.DirectionalLight(PALETTE.sun, 3.4)
-  sun.castShadow = true
-  sun.shadow.mapSize.set(2048, 2048)
-  Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, near: 1, far: 260 })
-  sun.shadow.bias = -0.0005
-  sun.shadow.normalBias = 0.04
-  scene.add(sun, sun.target)
+  // Golden hour: the engine's sunset rig, warmed and softened for mist.
   const sunDir = new THREE.Vector3(-0.75, 0.22, -0.62).normalize()
-  scene.add(new THREE.HemisphereLight("#e2d4b8", "#5c5238", 1.5))
+  const { sun, sky, rim } = lights.sunset(scene, { color: PALETTE.sun, intensity: 3.4, position: sunDir.clone().multiplyScalar(120).toArray(), area: 45 })
+  sky.color.set("#e2d4b8")
+  sky.groundColor.set("#5c5238")
+  sky.intensity = 1.5
+  rim.intensity = 0.35
 
   // A hazy sun disc low over the ridge.
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: softDot("rgba(255,226,170,1)"), fog: false, depthWrite: false, transparent: true, opacity: 0.85 }))
@@ -278,7 +275,9 @@ export function buildWorld(scene, renderer) {
   water.receiveShadow = true
   scene.add(water)
 
-  const colliders = buildForest(scene)
+  // Trees, rocks and the cabin are solid spheres in the engine's physics.
+  const colliders = { add: ({ x, z, r }) => physics.addSphere([x, heightAt(x, z) + 1, z], r) }
+  buildForest(scene, colliders)
   buildShoreline(scene, colliders)
   buildCabin(scene, colliders)
   buildRidges(scene)
@@ -286,7 +285,6 @@ export function buildWorld(scene, renderer) {
 
   return {
     sun,
-    colliders,
     water,
     /** Keeps the sun's shadow box and disc around wherever the camera is. */
     follow(center, camera, elapsed) {
@@ -323,7 +321,7 @@ function firGeometry() {
   return merged
 }
 
-function buildForest(scene) {
+function buildForest(scene, colliders) {
   const spots = []
   let tries = 0
   while (spots.length < 2600 && tries++ < 40000) {
@@ -353,29 +351,7 @@ function buildForest(scene) {
   mesh.castShadow = true
   mesh.receiveShadow = true
   scene.add(mesh)
-  return createColliderGrid(spots.map((t) => ({ x: t.x, z: t.z, r: 0.6 * t.s + 0.6 })))
-}
-
-/** A spatial hash of round obstacles, so the car only checks what is near it. */
-function createColliderGrid(list) {
-  const CELL = 10
-  const grid = new Map()
-  const key = (cx, cz) => cx * 10000 + cz
-  const add = (c) => {
-    const k = key(Math.floor(c.x / CELL), Math.floor(c.z / CELL))
-    if (!grid.has(k)) grid.set(k, [])
-    grid.get(k).push(c)
-  }
-  list.forEach(add)
-  return {
-    add,
-    near(x, z) {
-      const out = []
-      const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL)
-      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) out.push(...(grid.get(key(cx + i, cz + j)) ?? []))
-      return out
-    },
-  }
+  for (const t of spots) colliders.add({ x: t.x, z: t.z, r: 0.6 * t.s + 0.6 })
 }
 
 function buildShoreline(scene, colliders) {

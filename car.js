@@ -18,8 +18,13 @@ const ACCEL = 7
 const BRAKE = 18
 const REVERSE = 7
 
-/** One arcade step. `controls` is { throttle: -1..1, steer: -1..1, brake: bool }. */
-export function driveCar(car, controls, dt, colliders) {
+/**
+ * One arcade step, in two halves around the engine's physics step:
+ * `driveCar` turns the controls into the body's velocity, then after
+ * `physics.step(dt)` has pushed it off trees and rocks, `settleCar` reads it back.
+ * `controls` is { throttle: -1..1, steer: -1..1, brake: bool }.
+ */
+export function driveCar(car, controls, dt, body) {
   const info = roadInfo(car.x, car.z, car.roadHint)
   car.roadHint = info.index
   car.offRoad = math.damp(car.offRoad, info.dist > ROAD_WIDTH / 2 + 0.6 ? 1 : 0, 5, dt)
@@ -39,20 +44,16 @@ export function driveCar(car, controls, dt, colliders) {
   car.heading -= yawRate * dt
 
   const fx = -Math.sin(car.heading), fz = -Math.cos(car.heading)
-  let nx = car.x + fx * car.speed * dt
-  let nz = car.z + fz * car.speed * dt
+  body.position.set(car.x, car.y + 1, car.z)
+  body.velocity.set(fx * car.speed, 0, fz * car.speed)
+}
 
-  // Soft bumpers: trees, rocks, the cabin, the water's edge and the valley rim.
-  car.bump = 0
-  for (const c of colliders.near(nx, nz)) {
-    const dx = nx - c.x, dz = nz - c.z
-    const d = Math.hypot(dx, dz), min = c.r + 1.1
-    if (d < min && d > 0.0001) {
-      nx = c.x + (dx / d) * min
-      nz = c.z + (dz / d) * min
-      car.bump = Math.max(car.bump, Math.abs(car.speed))
-    }
-  }
+export function settleCar(car, body, dt) {
+  let nx = body.position.x
+  let nz = body.position.z
+  // Trees, rocks and the cabin, from the physics contacts.
+  car.bump = body.contacts.length ? Math.abs(car.speed) : 0
+  // The water's edge and the valley rim are curves the engine's boxes and spheres can't describe.
   const r = Math.hypot(nx, nz), theta = Math.atan2(nz, nx)
   const inner = shoreRadius(theta) - 2.5
   if (r < inner) {
@@ -74,6 +75,7 @@ export function driveCar(car, controls, dt, colliders) {
   car.y = math.damp(car.y, ground, 18, dt)
 
   // Lean the body into slopes and corners.
+  const fx = -Math.sin(car.heading), fz = -Math.cos(car.heading)
   const front = heightAt(nx + fx * 1.6, nz + fz * 1.6)
   const back = heightAt(nx - fx * 1.6, nz - fz * 1.6)
   const lx = -fz, lz = fx // the car's right side
